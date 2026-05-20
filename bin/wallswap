@@ -1,0 +1,415 @@
+#!/usr/bin/env bash
+#
+# wallswap — set a custom desktop wallpaper on macOS machines where an MDM
+# profile is enforcing a specific wallpaper file.
+#
+# This tool does NOT fight the MDM policy. It exploits the fact that many MDM
+# deployments ship the enforced wallpaper file as world-writable, so you can
+# replace the *contents* of the enforced file with any image you want. The
+# system keeps rendering "the file at the policy-pinned path" — it just now
+# contains your image.
+#
+# See the README for prerequisites, theory of operation, and caveats.
+#
+set -euo pipefail
+
+# ---- constants ---------------------------------------------------------------
+
+MANAGED_PLIST="/Library/Managed Preferences/com.apple.desktop.plist"
+BACKUP_DIR="${WALLSWAP_BACKUP_DIR:-$HOME/Library/Application Support/wallswap}"
+GALLERY_DIR="${WALLSWAP_GALLERY:-$HOME/Pictures/wallswap}"
+LAUNCH_AGENT_LABEL="com.wallswap.rotate"
+LAUNCH_AGENT_PLIST="$HOME/Library/LaunchAgents/$LAUNCH_AGENT_LABEL.plist"
+LAUNCH_AGENT_LOG_DIR="$HOME/Library/Logs/wallswap"
+PROG="$(basename "$0")"
+SELF_PATH="$(/usr/bin/python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0" 2>/dev/null || printf '%s' "$0")"
+
+# ---- helpers -----------------------------------------------------------------
+
+err()  { printf 'error: %s\n' "$*" >&2; }
+info() { printf '%s\n' "$*"; }
+
+usage() {
+    cat <<EOF
+usage: $PROG <image-path>        set custom wallpaper from <image-path>
+       $PROG --gallery [dir]     pick a random image from the gallery and set it
+                                 (defaults to \$WALLSWAP_GALLERY or ~/Pictures/wallswap)
+       $PROG --rotate <interval> install a LaunchAgent that rotates from the gallery
+                                 every <interval>: e.g. 30m, 2h, 1d, or seconds (3600)
+       $PROG --rotate-stop       uninstall the rotation LaunchAgent
+       $PROG --rotate-status     show whether rotation is active and the interval
+       $PROG --check             diagnose whether this machine is compatible
+       $PROG --restore           restore the original MDM-pushed wallpaper
+       $PROG --target            print the MDM-enforced wallpaper path and exit
+       $PROG --help              show this help
+
+Environment:
+  WALLSWAP_BACKUP_DIR  override backup directory (default: $BACKUP_DIR)
+  WALLSWAP_GALLERY     override gallery directory (default: $GALLERY_DIR)
+EOF
+}
+
+# Read the MDM-enforced wallpaper path from the managed preferences plist.
+# Prints the absolute path on stdout, or returns non-zero if not found.
+detect_target() {
+    if [[ ! -r "$MANAGED_PLIST" ]]; then
+        return 1
+    fi
+    # plutil's -extract with raw output is stable back to macOS 10.15.
+    local path
+    path=$(/usr/bin/plutil -extract override-picture-path raw -o - "$MANAGED_PLIST" 2>/dev/null || true)
+    if [[ -z "$path" || "$path" == "null" ]]; then
+        return 1
+    fi
+    printf '%s' "$path"
+}
+
+# Write the current target's bytes to $BACKUP_DIR, keyed by the target path.
+# Idempotent: skips if a backup already exists for this target.
+ensure_backup() {
+    local target="$1"
+    mkdir -p "$BACKUP_DIR"
+    # Encode the target path into a flat filename so backups for different
+    # targets don't collide.
+    local safe
+    safe=$(printf '%s' "$target" | /usr/bin/sed 's|/|_|g; s|^_||')
+    local backup="$BACKUP_DIR/$safe.original"
+    if [[ ! -f "$backup" ]]; then
+        /bin/cp -p "$target" "$backup"
+        info "backed up original -> $backup"
+    fi
+    printf '%s' "$backup"
+}
+
+# Kick WallpaperAgent so it re-reads the on-disk image bytes. We can't use
+# launchctl kickstart on SIP-protected services; killall works because the
+# service is auto-respawned by launchd.
+restart_agent() {
+    /usr/bin/killall WallpaperAgent 2>/dev/null || true
+}
+
+# ---- commands ----------------------------------------------------------------
+
+cmd_check() {
+    local ok=1
+
+    info "wallswap diagnostic"
+    info ""
+
+    if [[ -r "$MANAGED_PLIST" ]]; then
+        info "[ok] managed preferences plist: $MANAGED_PLIST"
+    else
+        err "[!!] no managed preferences plist at $MANAGED_PLIST"
+        err "     This machine doesn't appear to be MDM-managed for wallpaper."
+        err "     You probably don't need wallswap — just use System Settings."
+        ok=0
+    fi
+
+    local target
+    if target=$(detect_target); then
+        info "[ok] MDM-enforced wallpaper path: $target"
+    else
+        err "[!!] could not read override-picture-path from managed plist"
+        err "     Your MDM may be enforcing wallpaper via a different mechanism."
+        ok=0
+    fi
+
+    if [[ -n "${target:-}" ]]; then
+        if [[ -f "$target" ]]; then
+            info "[ok] target file exists"
+        else
+            err "[!!] target file missing: $target"
+            ok=0
+        fi
+        if [[ -w "$target" ]]; then
+            info "[ok] target file is writable by your user (no sudo needed)"
+        else
+            err "[!!] target file is NOT writable: $target"
+            err "     mode: $(/usr/bin/stat -f '%Sp' "$target" 2>/dev/null || echo unknown)"
+            err "     wallswap requires the MDM to ship the file world-writable,"
+            err "     or for you to have root. Neither appears to hold."
+            ok=0
+        fi
+    fi
+
+    if /usr/bin/command -v sips >/dev/null 2>&1; then
+        info "[ok] sips available for image conversion"
+    else
+        err "[!!] sips not found — expected as macOS builtin"
+        ok=0
+    fi
+
+    info ""
+    if [[ $ok -eq 1 ]]; then
+        info "result: wallswap should work on this machine."
+        return 0
+    else
+        err "result: wallswap likely will NOT work. See flags above."
+        return 1
+    fi
+}
+
+cmd_target() {
+    local target
+    if ! target=$(detect_target); then
+        err "could not detect MDM-enforced wallpaper path"
+        err "run '$PROG --check' for a full diagnostic"
+        exit 1
+    fi
+    printf '%s\n' "$target"
+}
+
+cmd_restore() {
+    local target
+    if ! target=$(detect_target); then
+        err "could not detect MDM-enforced wallpaper path"
+        exit 1
+    fi
+    local safe
+    safe=$(printf '%s' "$target" | /usr/bin/sed 's|/|_|g; s|^_||')
+    local backup="$BACKUP_DIR/$safe.original"
+    if [[ ! -f "$backup" ]]; then
+        err "no backup at $backup"
+        err "nothing to restore from — either you never ran wallswap here, or"
+        err "WALLSWAP_BACKUP_DIR is set to a different location."
+        exit 1
+    fi
+    if [[ ! -w "$target" ]]; then
+        err "target not writable: $target"
+        exit 1
+    fi
+    /bin/cp "$backup" "$target"
+    restart_agent
+    info "restored: $backup -> $target"
+}
+
+cmd_set() {
+    local src="$1"
+    if [[ ! -f "$src" ]]; then
+        err "file not found: $src"
+        exit 1
+    fi
+
+    local target
+    if ! target=$(detect_target); then
+        err "could not detect MDM-enforced wallpaper path"
+        err "run '$PROG --check' for a full diagnostic"
+        exit 1
+    fi
+    if [[ ! -w "$target" ]]; then
+        err "target not writable: $target"
+        err "run '$PROG --check' for details"
+        exit 1
+    fi
+
+    ensure_backup "$target" >/dev/null
+
+    # Convert to the same format as the target file. macOS's WallpaperAgent
+    # keys off the path extension; swapping in a PNG when the target expects
+    # JPEG produces inconsistent results. sips reads anything macOS knows.
+    local ext="${target##*.}"
+    local fmt
+    case "$(printf '%s' "$ext" | /usr/bin/tr '[:upper:]' '[:lower:]')" in
+        jpg|jpeg) fmt=jpeg ;;
+        png)      fmt=png ;;
+        heic)     fmt=heic ;;
+        tiff|tif) fmt=tiff ;;
+        *)
+            err "unsupported target extension: .$ext"
+            err "supported: jpg, jpeg, png, heic, tiff, tif"
+            exit 1
+            ;;
+    esac
+
+    local tmp
+    tmp=$(/usr/bin/mktemp -t wallswap).$ext
+    # shellcheck disable=SC2064
+    trap "/bin/rm -f '$tmp'" EXIT
+
+    /usr/bin/sips -s format "$fmt" "$src" --out "$tmp" >/dev/null
+    /bin/cp "$tmp" "$target"
+    restart_agent
+
+    info "set: $src -> $target"
+    info "(applied to all displays and all Spaces; allow a second to redraw)"
+}
+
+# Pick a random image file from a directory. Prints the path on stdout, or
+# returns non-zero with a message on stderr.
+pick_random_from_gallery() {
+    local dir="$1"
+    if [[ ! -d "$dir" ]]; then
+        err "gallery directory not found: $dir"
+        err "create it and drop images in, or set WALLSWAP_GALLERY"
+        return 1
+    fi
+    # Whitespace-safe random pick: read NUL-delimited paths into an array,
+    # then index a random element. BSD coreutils on macOS don't support
+    # `head -z` or `sort -Rz`, so we do it in bash.
+    local files=()
+    while IFS= read -r -d '' f; do
+        files+=("$f")
+    done < <(/usr/bin/find "$dir" -type f \( \
+            -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \
+            -o -iname '*.heic' -o -iname '*.tif' -o -iname '*.tiff' \
+            -o -iname '*.bmp' -o -iname '*.gif' \
+        \) -print0 2>/dev/null)
+    if (( ${#files[@]} == 0 )); then
+        err "no images found in: $dir"
+        return 1
+    fi
+    local idx=$(( RANDOM % ${#files[@]} ))
+    printf '%s' "${files[$idx]}"
+}
+
+cmd_gallery() {
+    local dir="${1:-$GALLERY_DIR}"
+    local pick
+    pick=$(pick_random_from_gallery "$dir") || exit 1
+    info "gallery pick: $pick"
+    cmd_set "$pick"
+}
+
+# Parse intervals like "30m", "2h", "1d", or a bare number (seconds).
+# Prints the resulting seconds on stdout.
+parse_interval() {
+    local raw="$1"
+    if [[ "$raw" =~ ^([0-9]+)([smhd]?)$ ]]; then
+        local n="${BASH_REMATCH[1]}"
+        local unit="${BASH_REMATCH[2]}"
+        case "$unit" in
+            s|"") printf '%d' "$n" ;;
+            m)    printf '%d' "$((n * 60))" ;;
+            h)    printf '%d' "$((n * 3600))" ;;
+            d)    printf '%d' "$((n * 86400))" ;;
+        esac
+        return 0
+    fi
+    return 1
+}
+
+cmd_rotate_install() {
+    local raw="${1:-}"
+    if [[ -z "$raw" ]]; then
+        err "missing interval (e.g. 30m, 2h, 1d, or seconds)"
+        exit 2
+    fi
+    local seconds
+    if ! seconds=$(parse_interval "$raw"); then
+        err "invalid interval: $raw"
+        err "use a number plus s/m/h/d, or bare seconds (e.g. 30m, 2h, 1d, 3600)"
+        exit 2
+    fi
+    if (( seconds < 60 )); then
+        err "interval too short: ${seconds}s (minimum 60s — launchd throttles below that)"
+        exit 2
+    fi
+
+    if [[ ! -d "$GALLERY_DIR" ]]; then
+        err "gallery directory not found: $GALLERY_DIR"
+        err "create it and add images before installing rotation"
+        exit 1
+    fi
+
+    /bin/mkdir -p "$LAUNCH_AGENT_LOG_DIR" "$(/usr/bin/dirname "$LAUNCH_AGENT_PLIST")"
+
+    /bin/cat > "$LAUNCH_AGENT_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$LAUNCH_AGENT_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$SELF_PATH</string>
+        <string>--gallery</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>WALLSWAP_GALLERY</key>
+        <string>$GALLERY_DIR</string>
+        <key>WALLSWAP_BACKUP_DIR</key>
+        <string>$BACKUP_DIR</string>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>$seconds</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>$LAUNCH_AGENT_LOG_DIR/rotate.log</string>
+    <key>StandardErrorPath</key>
+    <string>$LAUNCH_AGENT_LOG_DIR/rotate.err</string>
+</dict>
+</plist>
+EOF
+
+    # If a previous agent is loaded, unload it first so the new interval takes effect.
+    /bin/launchctl unload "$LAUNCH_AGENT_PLIST" 2>/dev/null || true
+    /bin/launchctl load "$LAUNCH_AGENT_PLIST"
+
+    info "rotation installed: every ${seconds}s ($raw)"
+    info "  plist: $LAUNCH_AGENT_PLIST"
+    info "  logs:  $LAUNCH_AGENT_LOG_DIR/rotate.{log,err}"
+    info "  uninstall: $PROG --rotate-stop"
+}
+
+cmd_rotate_stop() {
+    if [[ ! -f "$LAUNCH_AGENT_PLIST" ]]; then
+        info "rotation is not installed"
+        return 0
+    fi
+    /bin/launchctl unload "$LAUNCH_AGENT_PLIST" 2>/dev/null || true
+    /bin/rm -f "$LAUNCH_AGENT_PLIST"
+    info "rotation uninstalled"
+}
+
+cmd_rotate_status() {
+    if [[ ! -f "$LAUNCH_AGENT_PLIST" ]]; then
+        info "rotation: not installed"
+        return 0
+    fi
+    local seconds
+    seconds=$(/usr/bin/plutil -extract StartInterval raw -o - "$LAUNCH_AGENT_PLIST" 2>/dev/null || echo "?")
+    info "rotation: installed (every ${seconds}s)"
+    info "  plist: $LAUNCH_AGENT_PLIST"
+    if /bin/launchctl list "$LAUNCH_AGENT_LABEL" >/dev/null 2>&1; then
+        info "  loaded: yes"
+    else
+        info "  loaded: no (run: launchctl load $LAUNCH_AGENT_PLIST)"
+    fi
+    info "  gallery: $GALLERY_DIR"
+}
+
+# ---- dispatch ----------------------------------------------------------------
+
+if [[ $# -eq 0 ]]; then
+    usage >&2
+    exit 2
+fi
+
+case "$1" in
+    -h|--help)        usage; exit 0 ;;
+    --check)          cmd_check ;;
+    --target)         cmd_target ;;
+    --restore)        cmd_restore ;;
+    --gallery)        cmd_gallery "${2:-}" ;;
+    --rotate)         cmd_rotate_install "${2:-}" ;;
+    --rotate-stop)    cmd_rotate_stop ;;
+    --rotate-status)  cmd_rotate_status ;;
+    -*)
+        err "unknown option: $1"
+        usage >&2
+        exit 2
+        ;;
+    *)
+        if [[ $# -ne 1 ]]; then
+            err "expected exactly one image path argument"
+            usage >&2
+            exit 2
+        fi
+        cmd_set "$1"
+        ;;
+esac
